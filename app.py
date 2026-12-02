@@ -1,15 +1,16 @@
+from html import escape
 from pathlib import Path
 from urllib.parse import quote
-from geopy.geocoders import Nominatim
-from html import escape
-import json
+
 import pandas as pd
 import requests
+from geopy.geocoders import Nominatim
 from ipyleaflet import GeoJSON, Map, Marker, Popup
 from ipywidgets import HTML
+from route_accessibility import get_trial_accessibility
 from shiny import App, reactive, render, ui
 from shinywidgets import output_widget, render_widget
-from route_accessibility import get_trial_accessibility
+
 BASE_DIR = Path(__file__).resolve().parent
 COUNTY_FILE_CANDIDATES = [
     BASE_DIR / "cite_county_explorer.csv",
@@ -28,7 +29,7 @@ for _candidate in TRIAL_FILE_CANDIDATES:
         continue
     try:
         _columns = pd.read_csv(_candidate, nrows=0).columns
-    except Exception:
+    except Exception:  # noqa: BLE001, S112
         continue
     required_location_columns = {
         "facility_address",
@@ -80,8 +81,7 @@ def normalize_zip_value(value):
     if pd.isna(value):
         return ""
     text = str(value).strip()
-    if text.endswith(".0"):
-        text = text[:-2]
+    text = text.removesuffix(".0")
     digits = "".join(ch for ch in text if ch.isdigit())
     return digits[:5]
 def extract_address_zip(value):
@@ -332,7 +332,7 @@ def geocode_address(address):
             "longitude": float(location.longitude),
             "address": location.address,
         }
-    except Exception:
+    except Exception:  # noqa: BLE001
         return None
 
 
@@ -350,7 +350,7 @@ def google_maps_directions_url(
 
 
 def haversine_distance(lat1, lon1, lat2, lon2):
-    from math import radians, sin, cos, asin, sqrt
+    from math import asin, cos, radians, sin, sqrt
 
     earth_radius_miles = 3958.8
     lat1, lon1 = radians(float(lat1)), radians(float(lon1))
@@ -1471,7 +1471,7 @@ def server(input, output, session):
             result["destination_latitude"] = float(destination_lat)
             result["destination_longitude"] = float(destination_lon)
             return result
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return {"error": str(exc)}
 
     @render.ui
@@ -1724,7 +1724,7 @@ def server(input, output, session):
                         clicked_state.set(match)
                 layer.on_click(state_clicked)
                 m.add_layer(layer)
-            except Exception:
+            except Exception:  # noqa: BLE001, S110
                 pass
             return m
         state_rows = county_data[county_data["state_name"] == state]
@@ -1789,7 +1789,7 @@ def server(input, output, session):
                             [max(b[1][0] for b in bounds), max(b[1][1] for b in bounds)],
                         ]
                     )
-            except Exception:
+            except Exception:  # noqa: BLE001, S110
                 pass
             return m
         sites = verified_map_sites(filtered_trial_sites())

@@ -1,6 +1,6 @@
 shiny==1.8.0
 shinywidgets==0.8.1
-ipyleaflet==0.20.0
+ipyleaflet==0.19.2
 ipywidgets==8.1.9
 geopy==2.5.0
 requests==2.34.2
