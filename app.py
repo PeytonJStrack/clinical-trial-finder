@@ -225,10 +225,6 @@ def get_column(row, names):
             return row[name]
     return None
 def no_trial_sites():
-    # An empty frame that still has every trial_sites column. A bare
-    # pd.DataFrame() has no columns, and code such as
-    # sites.dropna(subset=["map_latitude", ...]) then raises KeyError, which
-    # in a reactive effect ends the whole Shiny session.
     return trial_sites.iloc[0:0].copy()
 def trial_sites_for_state(state):
     if not state or state == "United States":
@@ -250,12 +246,6 @@ def verified_map_sites(frame):
     return frame.loc[frame["transit_ready"].fillna(False).astype(bool)].dropna(
         subset=["resolved_latitude", "resolved_longitude"]
     ).copy()
-# ---------------------------------------------------------------------------
-# LOCAL MAP BOUNDARIES
-# ---------------------------------------------------------------------------
-# Boundary data is bundled with the application so the public deployment does
-# not depend on EPA/GitHub being reachable at runtime. This is important for
-# Posit Connect reliability.
 STATE_GEOJSON_FILE = BASE_DIR / "cite_us_states.geojson"
 DRILLDOWN_STATE_GEOJSON_FILE = BASE_DIR / "cite_us_states_drilldown.geojson"
 COUNTY_GEOJSON_FILE = BASE_DIR / "cite_us_counties.geojson"
@@ -1300,10 +1290,6 @@ def server(input, output, session):
         value = clicked_state()
         if value is None:
             return
-        # A map click can occur while the previous state's county is still
-        # selected. Update the state and reset the county in the same UI
-        # operation so the map never tries to render a county from the old
-        # state against the new state's geometry.
         choices = sorted(
             county_data.loc[
                 county_data["state_name"] == value,
@@ -1361,8 +1347,6 @@ def server(input, output, session):
         state = input.state()
         county = input.county()
         if state == "United States":
-            # At the national level, the trial landscape cards should reflect
-            # the full dataset rather than appearing blank.
             return trial_sites.copy()
         if county in (None, "", "All Counties"):
             return trial_sites_for_state(state)
@@ -1814,9 +1798,6 @@ def server(input, output, session):
         state = input.state()
         county = input.county()
 
-        # ------------------------------------------------------------
-        # NATIONAL VIEW: state boundaries + clickable states
-        # ------------------------------------------------------------
         if state == "United States":
             data = load_state_boundaries()
             layer = GeoJSON(
@@ -1851,13 +1832,6 @@ def server(input, output, session):
             str(state_rows.iloc[0]["state_fips"]).replace(".0", "").zfill(2)
             if not state_rows.empty else ""
         )
-
-        # ------------------------------------------------------------
-        # STATE VIEW and SELECTED-COUNTY VIEW share one map:
-        #   every county in the state is drawn and clickable, except the
-        #   selected county, which is drawn as a separate highlighted,
-        #   non-clickable layer.
-        # ------------------------------------------------------------
         row = selected_row() if county not in (None, "", "All Counties") else None
         selected_fips = (
             str(row["county_fips"]).replace(".0", "").zfill(3) if row is not None else None
@@ -1880,11 +1854,6 @@ def server(input, output, session):
             center, zoom = (39.8283, -98.5795), 4
         layers = []
 
-        # Keep a lightweight national state layer available while drilled into
-        # a state/county.  This is intentionally a separately simplified
-        # GeoJSON: sending the full national geometry together with county
-        # polygons makes the browser do unnecessary work during the state
-        # transition and can crash the widget on some machines.
         national_state_layer = GeoJSON(
             data=load_drilldown_state_boundaries(),
             style={
@@ -1977,23 +1946,12 @@ def server(input, output, session):
 
         if row is None:
             return build_map(center, zoom, layers)
-
-        # Map markers come from the original county trial-site table, not
-        # from the dashboard filter pipeline.  This is the same county-level
-        # source the app used before the marker regression.  The selected
-        # county row determines the records; only verified physical
-        # locations with resolved coordinates are allowed to become markers.
         marker_source = trial_sites_for(row)
         sites = verified_map_sites(marker_source)
 
-        # The map camera is already determined entirely by the county/state
-        # boundary above. Markers never participate in camera placement.
         if sites.empty:
             return build_map(center, zoom, layers)
 
-        # Use the map-specific coordinate columns that are populated during
-        # startup validation. These are deliberately separate from the
-        # original ClinicalTrials.gov city-center coordinates.
         locations = sites.groupby(["map_latitude", "map_longitude"], dropna=False)
         for (latitude, longitude), location_sites in locations:
             facility_values = location_sites.get("facility", pd.Series(index=location_sites.index)).dropna().astype(str).str.strip().unique()
@@ -2023,11 +1981,7 @@ def server(input, output, session):
                 ("".join(trials) or "<li>No trial IDs available</li>") +
                 f'</ul>{action_html}</div>'
             )
-            # Bind the HTML widget directly. An ipyleaflet Popup(child=...) whose
-            # own `location` is left at its default [0, 0] is briefly opened at
-            # [0, 0] by the frontend when its content loads, and Leaflet's
-            # autoPan drags the map to the Gulf of Guinea.
-            # Create the HTML before the Marker that refers to it (see build_map).
+
             popup = HTML(value=popup_html)
             layers.append(Marker(
                 location=(float(latitude), float(longitude)),
