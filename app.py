@@ -1,11 +1,24 @@
 from html import escape
+import json
 from pathlib import Path
 from urllib.parse import quote
+from functools import lru_cache
 
 import pandas as pd
 import requests
+import ipyleaflet
+import shinywidgets
+print(f"DEBUG: ipyleaflet={ipyleaflet.__version__}, shinywidgets={shinywidgets.__version__}")
 from geopy.geocoders import Nominatim
-from ipyleaflet import GeoJSON, Map, Marker, Popup
+from ipyleaflet import (
+    AttributionControl,
+    GeoJSON,
+    Map,
+    Marker,
+    ZoomControl,
+    basemap_to_tiles,
+    basemaps,
+)
 from ipywidgets import HTML
 from route_accessibility import get_trial_accessibility
 from shiny import App, reactive, render, ui
@@ -211,16 +224,22 @@ def get_column(row, names):
         if name in row.index:
             return row[name]
     return None
+def no_trial_sites():
+    # An empty frame that still has every trial_sites column. A bare
+    # pd.DataFrame() has no columns, and code such as
+    # sites.dropna(subset=["map_latitude", ...]) then raises KeyError, which
+    # in a reactive effect ends the whole Shiny session.
+    return trial_sites.iloc[0:0].copy()
 def trial_sites_for_state(state):
     if not state or state == "United States":
-        return pd.DataFrame()
+        return no_trial_sites()
     rows = county_data.loc[county_data["state_name"] == state, "state_fips"].dropna().unique()
     if len(rows) == 0:
-        return pd.DataFrame()
+        return no_trial_sites()
     return trial_sites.loc[trial_sites["state_fips"] == str(rows[0]).zfill(2)].copy()
 def trial_sites_for(row):
     if row is None:
-        return pd.DataFrame()
+        return no_trial_sites()
     return trial_sites.loc[
         (trial_sites["state_fips"] == str(row["state_fips"]).zfill(2))
         & (trial_sites["county_fips"] == str(row["county_fips"]).zfill(3))
@@ -231,37 +250,65 @@ def verified_map_sites(frame):
     return frame.loc[frame["transit_ready"].fillna(False).astype(bool)].dropna(
         subset=["resolved_latitude", "resolved_longitude"]
     ).copy()
-STATE_GEOJSON_URL = "https://raw.githubusercontent.com/PublicaMundi/MappingAPI/master/data/geojson/us-states.json"
-COUNTY_GEOJSON_URL = "https://geopub.epa.gov/ArcGIS/rest/services/NEPmap/context/MapServer/5/query"
-def load_state_boundaries():
-    response = requests.get(STATE_GEOJSON_URL, timeout=20)
-    response.raise_for_status()
-    return response.json()
+# ---------------------------------------------------------------------------
+# LOCAL MAP BOUNDARIES
+# ---------------------------------------------------------------------------
+# Boundary data is bundled with the application so the public deployment does
+# not depend on EPA/GitHub being reachable at runtime. This is important for
+# Posit Connect reliability.
+STATE_GEOJSON_FILE = BASE_DIR / "cite_us_states.geojson"
+DRILLDOWN_STATE_GEOJSON_FILE = BASE_DIR / "cite_us_states_drilldown.geojson"
+COUNTY_GEOJSON_FILE = BASE_DIR / "cite_us_counties.geojson"
+
+with STATE_GEOJSON_FILE.open("r", encoding="utf-8") as _f:
+    STATE_BOUNDARIES = json.load(_f)
+
+with COUNTY_GEOJSON_FILE.open("r", encoding="utf-8") as _f:
+    COUNTY_BOUNDARIES = json.load(_f)
+
 def normalize_county_feature_properties(geojson):
     for feature in geojson.get("features", []):
         props = feature.setdefault("properties", {})
         state = str(props.get("STATE_FIPS", "")).strip().replace(".0", "").zfill(2)
         county = str(
-            props.get("CNTY_FIPS", props.get("COUNTY_FIPS", ""))
+            props.get("CNTY_FIPS", props.get("COUNTY_FIP", props.get("COUNTY_FIPS", "")))
         ).strip().replace(".0", "").zfill(3)
         props["STATE_FIPS"] = state
         props["CNTY_FIPS"] = county
         props["FIPS"] = f"{state}{county}" if state and county else props.get("FIPS")
     return geojson
+
+normalize_county_feature_properties(COUNTY_BOUNDARIES)
+
+def load_state_boundaries():
+    return STATE_BOUNDARIES
+
+
+@lru_cache(maxsize=1)
+def load_drilldown_state_boundaries():
+    """Load the lightweight state geometry used only for cross-state clicks."""
+    with DRILLDOWN_STATE_GEOJSON_FILE.open("r", encoding="utf-8") as _f:
+        return json.load(_f)
+
 def load_county_boundaries(state_fips):
-    response = requests.get(
-        COUNTY_GEOJSON_URL,
-        params={
-            "where": f"STATE_FIPS = '{state_fips}'",
-            "outFields": "NAME,STATE_FIPS,CNTY_FIPS,FIPS",
-            "returnGeometry": "true",
-            "outSR": "4326",
-            "f": "geojson",
-        },
-        timeout=20,
-    )
-    response.raise_for_status()
-    return normalize_county_feature_properties(response.json())
+    state_fips = str(state_fips).replace(".0", "").zfill(2)
+    features = [
+        feature for feature in COUNTY_BOUNDARIES.get("features", [])
+        if str(feature.get("properties", {}).get("STATE_FIPS", "")).zfill(2) == state_fips
+    ]
+    return {"type": "FeatureCollection", "features": features}
+
+def load_selected_county_boundary(state_fips, county_fips):
+    state_fips = str(state_fips).replace(".0", "").zfill(2)
+    county_fips = str(county_fips).replace(".0", "").zfill(3)
+    features = [
+        feature for feature in COUNTY_BOUNDARIES.get("features", [])
+        if (
+            str(feature.get("properties", {}).get("STATE_FIPS", "")).zfill(2) == state_fips
+            and str(feature.get("properties", {}).get("CNTY_FIPS", "")).zfill(3) == county_fips
+        )
+    ]
+    return {"type": "FeatureCollection", "features": features}
 def geometry_bounds(geometry):
     points = []
     def walk(value):
@@ -277,6 +324,56 @@ def geometry_bounds(geometry):
     lats = [p[0] for p in points]
     lons = [p[1] for p in points]
     return [[min(lats), min(lons)], [max(lats), max(lons)]]
+def merge_bounds(bounds_list):
+    bounds_list = [b for b in bounds_list if b]
+    if not bounds_list:
+        return None
+    return [
+        [min(b[0][0] for b in bounds_list), min(b[0][1] for b in bounds_list)],
+        [max(b[1][0] for b in bounds_list), max(b[1][1] for b in bounds_list)],
+    ]
+def map_view_for_bounds(bounds, width_px=700, height_px=440, max_zoom=12):
+    """Center and zoom that fit [[south, west], [north, east]] in the map box.
+
+    Computed in Python so the view is sent with the widget's first state.
+    ipyleaflet's Map.fit_bounds() is not Leaflet's fitBounds: it is an asyncio
+    loop that changes zoom and waits for the browser to send `bounds` back, one
+    network round trip per zoom step.
+    """
+    from math import log, log2, pi, radians, sin
+    (south, west), (north, east) = bounds
+    def merc_y(lat):
+        s_ = sin(radians(max(min(lat, 85.0), -85.0)))
+        return log((1 + s_) / (1 - s_)) / 2
+    lon_frac = max((east - west) / 360.0, 1e-9)
+    lat_frac = max((merc_y(north) - merc_y(south)) / (2 * pi), 1e-9)
+    zoom = min(log2(width_px / 256 / lon_frac), log2(height_px / 256 / lat_frac))
+    zoom = max(1, min(max_zoom, int(zoom)))
+    return ((south + north) / 2, (west + east) / 2), zoom
+def build_map(center, zoom, layers):
+    """Create the ipyleaflet Map *after* every widget it refers to.
+
+    shinywidgets opens one comm per widget, in the order the widgets were
+    constructed. ipyleaflet's Map() normally creates its tile layer and its
+    zoom/attribution controls after itself, and layers are usually added after
+    the Map, so the browser can receive the Map (whose `layers` list names its
+    children) before the children exist there. The layer then resolves to
+    undefined, jupyter-leaflet throws inside a promise, and every remaining
+    layer is silently skipped: missing counties, missing markers, or a blank
+    map. Building all children first, then the Map, removes that race.
+    """
+    base = basemap_to_tiles(basemaps.OpenStreetMap.Mapnik)
+    base.base = True
+    controls = (ZoomControl(), AttributionControl(position="bottomright"))
+    return Map(
+        center=center,
+        zoom=zoom,
+        scroll_wheel_zoom=True,
+        layers=(base, *layers),
+        controls=controls,
+        zoom_control=False,
+        attribution_control=False,
+    )
 def trial_status_series(frame):
     for column in ("recruitment_status", "overall_status", "status"):
         if column in frame.columns:
@@ -1203,7 +1300,27 @@ def server(input, output, session):
         value = clicked_state()
         if value is None:
             return
-        ui.update_select("state", selected=value, session=session)
+        # A map click can occur while the previous state's county is still
+        # selected. Update the state and reset the county in the same UI
+        # operation so the map never tries to render a county from the old
+        # state against the new state's geometry.
+        choices = sorted(
+            county_data.loc[
+                county_data["state_name"] == value,
+                "county_only",
+            ].dropna().astype(str).unique()
+        )
+        ui.update_select(
+            "state",
+            selected=value,
+            session=session,
+        )
+        ui.update_select(
+            "county",
+            choices=["All Counties"] + choices,
+            selected="All Counties",
+            session=session,
+        )
         clicked_state.set(None)
     @reactive.effect
     def _apply_clicked_county():
@@ -1244,7 +1361,9 @@ def server(input, output, session):
         state = input.state()
         county = input.county()
         if state == "United States":
-            return pd.DataFrame()
+            # At the national level, the trial landscape cards should reflect
+            # the full dataset rather than appearing blank.
+            return trial_sites.copy()
         if county in (None, "", "All Counties"):
             return trial_sites_for_state(state)
         return trial_sites_for(selected_row())
@@ -1694,115 +1813,188 @@ def server(input, output, session):
     def trial_map():
         state = input.state()
         county = input.county()
+
+        # ------------------------------------------------------------
+        # NATIONAL VIEW: state boundaries + clickable states
+        # ------------------------------------------------------------
         if state == "United States":
-            m = Map(center=(39.8283, -98.5795), zoom=4, scroll_wheel_zoom=True)
-            try:
-                data = load_state_boundaries()
-                layer = GeoJSON(
-                    data=data,
-                    style={
-                        "color": "#1F5F94",
-                        "weight": 1.5,
-                        "fillColor": "#EAF3F8",
-                        "fillOpacity": 0.35,
-                    },
-                    hover_style={
-                        "color": "#D9823B",
-                        "weight": 2.5,
-                        "fillColor": "#FDF1E7",
-                        "fillOpacity": 0.65,
-                    },
-                )
-                def state_clicked(event=None, feature=None, **kwargs):
-                    feature = feature or kwargs.get("feature") or {}
-                    props = kwargs.get("properties") or (feature.get("properties", {}) if isinstance(feature, dict) else {})
-                    if not isinstance(props, dict):
-                        props = {}
-                    name = str(props.get("name", props.get("NAME", ""))).strip()
-                    match = next((s for s in states if s.lower() == name.lower()), None)
-                    if match:
-                        clicked_state.set(match)
-                layer.on_click(state_clicked)
-                m.add_layer(layer)
-            except Exception:  # noqa: BLE001, S110
-                pass
-            return m
+            data = load_state_boundaries()
+            layer = GeoJSON(
+                data=data,
+                style={
+                    "color": "#1F5F94",
+                    "weight": 1.5,
+                    "fillColor": "#EAF3F8",
+                    "fillOpacity": 0.35,
+                },
+                hover_style={
+                    "color": "#D9823B",
+                    "weight": 2.5,
+                    "fillColor": "#FDF1E7",
+                    "fillOpacity": 0.65,
+                },
+            )
+
+            def state_clicked(event=None, feature=None, **kwargs):
+                feature = feature or kwargs.get("feature") or {}
+                props = feature.get("properties", {}) if isinstance(feature, dict) else {}
+                name = str(props.get("name", props.get("NAME", ""))).strip()
+                match = next((s for s in states if s.lower() == name.lower()), None)
+                if match:
+                    clicked_state.set(match)
+
+            layer.on_click(state_clicked)
+            return build_map((39.8283, -98.5795), 4, [layer])
+
         state_rows = county_data[county_data["state_name"] == state]
-        state_fips = str(state_rows.iloc[0]["state_fips"]).zfill(2) if not state_rows.empty else ""
-        if county in (None, "", "All Counties"):
-            m = Map(center=(39.8283, -98.5795), zoom=6, scroll_wheel_zoom=True)
-            try:
-                data = load_county_boundaries(state_fips)
-                features = data.get("features", [])
-                layer = GeoJSON(
-                    data=data,
-                    style={
-                        "color": "#1F5F94",
-                        "weight": 1.0,
-                        "fillColor": "#EAF3F8",
-                        "fillOpacity": 0.32,
-                    },
-                    hover_style={
-                        "color": "#D9823B",
-                        "weight": 2.0,
-                        "fillColor": "#FDF1E7",
-                        "fillOpacity": 0.68,
-                    },
+        state_fips = (
+            str(state_rows.iloc[0]["state_fips"]).replace(".0", "").zfill(2)
+            if not state_rows.empty else ""
+        )
+
+        # ------------------------------------------------------------
+        # STATE VIEW and SELECTED-COUNTY VIEW share one map:
+        #   every county in the state is drawn and clickable, except the
+        #   selected county, which is drawn as a separate highlighted,
+        #   non-clickable layer.
+        # ------------------------------------------------------------
+        row = selected_row() if county not in (None, "", "All Counties") else None
+        selected_fips = (
+            str(row["county_fips"]).replace(".0", "").zfill(3) if row is not None else None
+        )
+        state_geo = load_county_boundaries(state_fips)
+        other_features = [
+            f for f in state_geo.get("features", [])
+            if str(f.get("properties", {}).get("CNTY_FIPS", "")).zfill(3) != selected_fips
+        ]
+        selected_geo = (
+            load_selected_county_boundary(state_fips, selected_fips)
+            if selected_fips else {"type": "FeatureCollection", "features": []}
+        )
+
+        focus = selected_geo["features"] if selected_geo["features"] else state_geo.get("features", [])
+        focus_bounds = merge_bounds([geometry_bounds(f.get("geometry", {})) for f in focus])
+        if focus_bounds:
+            center, zoom = map_view_for_bounds(focus_bounds)
+        else:
+            center, zoom = (39.8283, -98.5795), 4
+        layers = []
+
+        # Keep a lightweight national state layer available while drilled into
+        # a state/county.  This is intentionally a separately simplified
+        # GeoJSON: sending the full national geometry together with county
+        # polygons makes the browser do unnecessary work during the state
+        # transition and can crash the widget on some machines.
+        national_state_layer = GeoJSON(
+            data=load_drilldown_state_boundaries(),
+            style={
+                "color": "#6B8AA5",
+                "weight": 0.8,
+                "fillColor": "#FFFFFF",
+                "fillOpacity": 0.001,
+            },
+            hover_style={
+                "color": "#D9823B",
+                "weight": 1.8,
+                "fillColor": "#FDF1E7",
+                "fillOpacity": 0.14,
+            },
+        )
+
+        def state_clicked_in_drilldown(event=None, feature=None, **kwargs):
+            feature = feature or kwargs.get("feature") or {}
+            props = kwargs.get("properties") or (
+                feature.get("properties", {}) if isinstance(feature, dict) else {}
+            )
+            if not isinstance(props, dict):
+                props = {}
+            name = str(props.get("name", props.get("NAME", ""))).strip()
+            match = next((s for s in states if s.lower() == name.lower()), None)
+            if match and match != state:
+                clicked_state.set(match)
+
+        national_state_layer.on_click(state_clicked_in_drilldown)
+        layers.append(national_state_layer)
+
+        def county_clicked(event=None, feature=None, **kwargs):
+            feature = feature or kwargs.get("feature") or {}
+            props = feature.get("properties", {}) if isinstance(feature, dict) else {}
+            clicked_state_fips = str(
+                props.get("STATE_FIPS", state_fips)
+            ).replace(".0", "").zfill(2)
+            clicked_county_fips = str(
+                props.get("CNTY_FIPS", props.get("COUNTY_FIP", props.get("COUNTY_FIPS", "")))
+            ).replace(".0", "").zfill(3)
+            if clicked_county_fips == selected_fips:
+                return
+            match_rows = county_data[
+                (county_data["state_fips"] == clicked_state_fips)
+                & (county_data["county_fips"] == clicked_county_fips)
+            ]
+            if not match_rows.empty:
+                clicked_county.set(str(match_rows.iloc[0]["county_only"]))
+                return
+            name = str(props.get("NAME", props.get("name", ""))).strip()
+            if name:
+                choices = sorted(
+                    county_data.loc[county_data["state_name"] == state, "county_only"]
+                    .dropna().astype(str).unique()
                 )
-                def county_clicked(event=None, feature=None, **kwargs):
-                    feature = feature or kwargs.get("feature") or {}
-                    props = kwargs.get("properties") or (feature.get("properties", {}) if isinstance(feature, dict) else {})
-                    if not isinstance(props, dict):
-                        props = {}
-                    clicked_state_fips = str(props.get("STATE_FIPS", state_fips)).replace(".0", "").zfill(2)
-                    clicked_county_fips = str(props.get("CNTY_FIPS", props.get("COUNTY_FIPS", ""))).replace(".0", "").zfill(3)
-                    match_rows = county_data[
-                        (county_data["state_fips"] == clicked_state_fips)
-                        & (county_data["county_fips"] == clicked_county_fips)
-                    ]
-                    if not match_rows.empty:
-                        clicked_county.set(str(match_rows.iloc[0]["county_only"]))
-                        return
-                    name = str(props.get("NAME", props.get("name", ""))).strip()
-                    if not name:
-                        return
-                    choices = sorted(
-                        county_data.loc[
-                            county_data["state_name"] == state,
-                            "county_only",
-                        ].dropna().astype(str).unique()
-                    )
-                    match = next((c for c in choices if c.lower() == name.lower()), None)
-                    if match:
-                        clicked_county.set(match)
-                layer.on_click(county_clicked)
-                m.add_layer(layer)
-                bounds = []
-                for feature in features:
-                    b = geometry_bounds(feature.get("geometry", {}))
-                    if b:
-                        bounds.append(b)
-                if bounds:
-                    m.fit_bounds(
-                        [
-                            [min(b[0][0] for b in bounds), min(b[0][1] for b in bounds)],
-                            [max(b[1][0] for b in bounds), max(b[1][1] for b in bounds)],
-                        ]
-                    )
-            except Exception:  # noqa: BLE001, S110
-                pass
-            return m
-        sites = verified_map_sites(filtered_trial_sites())
+                match = next((c for c in choices if c.lower() == name.lower()), None)
+                if match:
+                    clicked_county.set(match)
+
+        if other_features:
+            counties_layer = GeoJSON(
+                data={"type": "FeatureCollection", "features": other_features},
+                style={
+                    "color": "#1F5F94",
+                    "weight": 1.0,
+                    "fillColor": "#EAF3F8",
+                    "fillOpacity": 0.32,
+                },
+                hover_style={
+                    "color": "#D9823B",
+                    "weight": 2.0,
+                    "fillColor": "#FDF1E7",
+                    "fillOpacity": 0.68,
+                },
+            )
+            counties_layer.on_click(county_clicked)
+            layers.append(counties_layer)
+
+        if selected_geo["features"]:
+            # No hover_style and no on_click: visually distinct, not a target.
+            layers.append(GeoJSON(
+                data=selected_geo,
+                style={
+                    "color": "#D9823B",
+                    "weight": 3.0,
+                    "fillColor": "#FDF1E7",
+                    "fillOpacity": 0.45,
+                },
+            ))
+
+        if row is None:
+            return build_map(center, zoom, layers)
+
+        # Map markers come from the original county trial-site table, not
+        # from the dashboard filter pipeline.  This is the same county-level
+        # source the app used before the marker regression.  The selected
+        # county row determines the records; only verified physical
+        # locations with resolved coordinates are allowed to become markers.
+        marker_source = trial_sites_for(row)
+        sites = verified_map_sites(marker_source)
+
+        # The map camera is already determined entirely by the county/state
+        # boundary above. Markers never participate in camera placement.
         if sites.empty:
-            row = selected_row()
-            if row is not None:
-                return Map(center=(39.8283, -98.5795), zoom=6, scroll_wheel_zoom=True)
-            return Map(center=(39.8283, -98.5795), zoom=6, scroll_wheel_zoom=True)
-        lat = float(sites["resolved_latitude"].mean())
-        lon = float(sites["resolved_longitude"].mean())
-        zoom = 11 if len(sites) <= 5 else 10
-        m = Map(center=(lat, lon), zoom=zoom, scroll_wheel_zoom=True)
-        locations = sites.groupby(["resolved_latitude", "resolved_longitude"], dropna=False)
+            return build_map(center, zoom, layers)
+
+        # Use the map-specific coordinate columns that are populated during
+        # startup validation. These are deliberately separate from the
+        # original ClinicalTrials.gov city-center coordinates.
+        locations = sites.groupby(["map_latitude", "map_longitude"], dropna=False)
         for (latitude, longitude), location_sites in locations:
             facility_values = location_sites.get("facility", pd.Series(index=location_sites.index)).dropna().astype(str).str.strip().unique()
             facility = facility_values[0] if len(facility_values) else "Clinical trial site"
@@ -1817,21 +2009,10 @@ def server(input, output, session):
                     label = escape(title) if title else escape(nct_id)
                     trials.append(f'<li><a href="https://clinicaltrials.gov/study/{quote(nct_id)}" target="_blank">{escape(nct_id)}</a>{" — " + label if title else ""}</li>')
             location_text = ", ".join([x for x in [address, city, state_name] if x])
-            destination = (
-                f'{float(location_sites["resolved_latitude"].dropna().iloc[0])},'
-                f'{float(location_sites["resolved_longitude"].dropna().iloc[0])}'
-            )
-            transit_url = (
-                "https://www.google.com/maps/dir/?api=1&destination="
-                + quote(destination)
-                + "&travelmode=transit"
-            )
+            destination = f'{float(location_sites["resolved_latitude"].dropna().iloc[0])},{float(location_sites["resolved_longitude"].dropna().iloc[0])}'
+            transit_url = "https://www.google.com/maps/dir/?api=1&destination=" + quote(destination) + "&travelmode=transit"
             action_html = (
-                f'<a href="{transit_url}" target="_blank" '
-                'style="display:inline-block;margin-top:8px;padding:7px 10px;'
-                'border-radius:6px;background:#164A7A;color:white;'
-                'text-decoration:none;font-weight:600">'
-                'Find Transit Directions</a>'
+                f'<a href="{transit_url}" target="_blank" style="display:inline-block;margin-top:8px;padding:7px 10px;border-radius:6px;background:#164A7A;color:white;text-decoration:none;font-weight:600">Find Transit Directions</a>'
             )
             popup_html = (
                 f'<div style="min-width:300px"><b>{escape(facility)}</b><br>'
@@ -1842,10 +2023,21 @@ def server(input, output, session):
                 ("".join(trials) or "<li>No trial IDs available</li>") +
                 f'</ul>{action_html}</div>'
             )
-            marker = Marker(location=(float(latitude), float(longitude)), draggable=False)
-            marker.popup = Popup(child=HTML(value=popup_html), close_button=True, auto_close=True)
-            m.add_layer(marker)
-        return m
+            # Bind the HTML widget directly. An ipyleaflet Popup(child=...) whose
+            # own `location` is left at its default [0, 0] is briefly opened at
+            # [0, 0] by the frontend when its content loads, and Leaflet's
+            # autoPan drags the map to the Gulf of Guinea.
+            # Create the HTML before the Marker that refers to it (see build_map).
+            popup = HTML(value=popup_html)
+            layers.append(Marker(
+                location=(float(latitude), float(longitude)),
+                draggable=False,
+                popup=popup,
+                popup_min_width=300,
+                popup_max_width=420,
+            ))
+
+        return build_map(center, zoom, layers)
     def national_context_card(title):
         return ui.div(
             ui.div(title, class_="context-title"),
