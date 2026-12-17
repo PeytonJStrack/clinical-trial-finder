@@ -8,7 +8,6 @@ import pandas as pd
 import requests
 import ipyleaflet
 import shinywidgets
-print(f"DEBUG: ipyleaflet={ipyleaflet.__version__}, shinywidgets={shinywidgets.__version__}")
 from geopy.geocoders import Nominatim
 from ipyleaflet import (
     AttributionControl,
@@ -505,7 +504,7 @@ body {
     max-width: 1260px;
     padding: 34px 34px 64px;
 }
-/* HERO */
+
 .hero {
     position: relative;
     padding: 16px 0 34px;
@@ -1392,14 +1391,44 @@ def server(input, output, session):
             sex_text = result.get("sex", pd.Series("", index=result.index)).fillna("").astype(str).str.upper().str.strip()
             result = result[sex_text.isin([sex.upper(), "ALL", ""])]
         if age:
-            minimum = pd.to_numeric(result.get("minimum_age", pd.Series(index=result.index)), errors="coerce")
-            maximum = pd.to_numeric(result.get("maximum_age", pd.Series(index=result.index)), errors="coerce")
+            standard_age = (
+                result.get(
+                    "standard_age",
+                    pd.Series("", index=result.index),
+                )
+                .fillna("")
+                .astype(str)
+                .str.upper()
+                .str.strip()
+            )
+
             if age == "Child":
-                mask = minimum.isna() | (minimum <= 17)
+                mask = standard_age.str.contains(
+                    "CHILD",
+                    na=False,
+                    regex=False,
+                )
+
             elif age == "Adult":
-                mask = maximum.isna() | (maximum >= 18)
+                mask = standard_age.str.contains(
+                    "ADULT",
+                    na=False,
+                    regex=False,
+                )
+
+            elif age == "Older Adult":
+                mask = standard_age.str.contains(
+                    "OLDER_ADULT",
+                    na=False,
+                    regex=False,
+                )
+
             else:
-                mask = maximum.isna() | (maximum >= 65)
+                mask = pd.Series(
+                    True,
+                    index=result.index,
+                )
+
             result = result[mask]
         if eligibility:
             eligibility_text = result.get("eligibility", pd.Series("", index=result.index)).fillna("").astype(str)
@@ -1946,7 +1975,7 @@ def server(input, output, session):
 
         if row is None:
             return build_map(center, zoom, layers)
-        marker_source = trial_sites_for(row)
+        marker_source = filtered_trial_sites()
         sites = verified_map_sites(marker_source)
 
         if sites.empty:
