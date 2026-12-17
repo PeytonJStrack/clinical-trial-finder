@@ -138,12 +138,7 @@ def get_transit_route(
     params = {
         "fromPlace": f"{origin_lat},{origin_lon}",
         "toPlace": f"{destination_lat},{destination_lon}",
-
-        "maxWalkingDistance": 1609,
-
-        "maxTransferWalkingDistance": 800,
-
-        "maxItineraries": 5,
+        "maxItineraries": 10,
     }
 
     response = requests.get(
