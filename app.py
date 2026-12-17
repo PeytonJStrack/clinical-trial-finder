@@ -1139,11 +1139,11 @@ app_ui = ui.page_fluid(
                 class_="trial-filter-item condition",
             ),
             ui.div(
-                ui.input_select("trial_status", "Recruitment status", choices=["", "RECRUITING", "NOT_YET_RECRUITING", "ACTIVE_NOT_RECRUITING", "ENROLLING_BY_INVITATION", "AVAILABLE"], selected=""),
+                ui.input_select( "trial_status", "Recruitment status", choices={"": "All statuses", "RECRUITING": "Recruiting", "NOT_YET_RECRUITING": "Not Yet Recruiting", "ACTIVE_NOT_RECRUITING": "Active, Not Recruiting", "ENROLLING_BY_INVITATION": "Enrolling by Invitation", "AVAILABLE": "Available",}, selected="",),
                 class_="trial-filter-item status",
             ),
             ui.div(
-                ui.input_select("trial_sex", "Sex", choices=["", "FEMALE", "MALE"], selected=""),
+                ui.input_select("trial_sex", "Sex", choices={"": "All", "FEMALE": "Female", "MALE": "Male",}, selected="",),
                 class_="trial-filter-item sex",
             ),
             ui.div(
