@@ -552,7 +552,7 @@ body {
     line-height: 1.72;
     margin-top: 18px;
 }
-/* SECTION HEADERS */
+
 .section {
     margin-top: 34px;
     margin-bottom: 17px;
@@ -577,7 +577,7 @@ body {
     margin-top: 6px;
     max-width: 790px;
 }
-/* EXPLORER */
+
 .explorer {
     background: var(--white);
     border: 1px solid var(--border);
@@ -614,7 +614,7 @@ body {
     font-size: 0.82rem;
     margin-bottom: 8px;
 }
-/* COUNTY HEADER */
+
 .county-header {
     margin-top: 31px;
     padding: 4px 0 0;
@@ -632,7 +632,7 @@ body {
     margin-top: 7px;
     font-size: 0.94rem;
 }
-/* CARDS */
+
 .metric-card,
 .signal-card,
 .context-card {
@@ -828,7 +828,7 @@ body {
     font-weight: 700;
     text-align: right;
 }
-/* MAP */
+
 .leaflet-container {
     border-radius: 11px;
 }
@@ -863,7 +863,7 @@ body {
     box-shadow: 0 0 0 0.18rem rgba(31, 95, 148, 0.12);
 }
 
-/* TRIAL ACCESSIBILITY */
+
 .accessibility-results-grid {
     display: grid;
     grid-template-columns: 1fr 1fr;
@@ -874,6 +874,7 @@ body {
 .accessibility-button {
     display: flex;
     align-items: flex-end;
+    margin-top: 25px;
 }
 
 .accessibility-button .btn {
@@ -896,7 +897,7 @@ body {
     }
 }
 
-/* FOOTER */
+
 .footer {
     border-top: 1px solid var(--border);
     margin-top: 45px;
@@ -905,7 +906,7 @@ body {
     font-size: 0.70rem;
     letter-spacing: 0.01em;
 }
-/* ADDRESSLESS TRIAL SITES */
+
 .addressless-section {
     margin-top: 38px;
 }
@@ -990,7 +991,7 @@ body {
         max-height: 280px;
     }
 }
-/* RESPONSIVE */
+
 @media (max-width: 768px) {
     .container-fluid {
         padding: 24px 18px 48px;
@@ -1445,7 +1446,7 @@ def server(input, output, session):
             )
             return
 
-        sites = selected_sites()
+        sites = filtered_trial_sites()
 
         if "transit_ready" in sites.columns:
             sites = sites[
@@ -1504,6 +1505,7 @@ def server(input, output, session):
             }
 
         return location
+        
 
     @reactive.effect
     def _select_nearest_site():
@@ -1512,7 +1514,7 @@ def server(input, output, session):
         if origin is None or "error" in origin:
             return
 
-        sites = selected_sites()
+        sites = filtered_trial_sites()
 
         if "transit_ready" in sites.columns:
             sites = sites[
@@ -1541,11 +1543,20 @@ def server(input, output, session):
             )
         return ui.div()
 
-    @reactive.calc
-    @reactive.event(input.calculate_accessibility)
-    def accessibility_result():
-        site_id = input.accessibility_site()
+    accessibility_route_requested = reactive.value(False)
 
+    @reactive.effect
+    @reactive.event(input.calculate_accessibility)
+    def _request_accessibility_route():
+        accessibility_route_requested.set(True)
+
+
+    @reactive.calc
+    def accessibility_result():
+        if not accessibility_route_requested():
+            return None
+
+        site_id = input.accessibility_site()
         if not site_id:
             return None
 
