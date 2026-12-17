@@ -1826,7 +1826,12 @@ def server(input, output, session):
     def trial_map():
         state = input.state()
         county = input.county()
-
+        input.trial_condition()
+        input.trial_status()
+        input.trial_sex()
+        input.trial_age()
+        input.trial_eligibility()
+        
         if state == "United States":
             data = load_state_boundaries()
             layer = GeoJSON(
